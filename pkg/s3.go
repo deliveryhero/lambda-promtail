@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"regexp"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/aws/aws-lambda-go/events"
@@ -205,7 +206,13 @@ func parseS3Log(ctx context.Context, b *batch, labels map[string]string, obj io.
 		model.LabelName(fmt.Sprintf("__aws_%s_owner", parser.logTypeLabel)): model.LabelValue(labels[parser.ownerLabelKey]),
 	}
 
-	ls = applyLabels(ls)
+	perLineLabels := labels["type"] == PerimeterXLogType && len(perimeterXLabelMappings) > 0
+	if !perLineLabels {
+		ls = applyLabels(ls)
+		if ls == nil {
+			return nil
+		}
+	}
 
 	// extract the timestamp of the nested event and sends the rest as raw json
 	if labels["type"] == CloudTrailLogType || labels["type"] == GuardDutyLogType {
@@ -264,7 +271,19 @@ func parseS3Log(ctx context.Context, b *batch, labels map[string]string, obj io.
 			}
 		}
 
-		if err := b.add(ctx, entry{ls, logproto.Entry{
+		entryLabels := ls
+		if perLineLabels {
+			entryLabels, err = perimeterXLabelsForLogLine(ls, logLine)
+			if err != nil {
+				level.Warn(*log).Log("msg", "skipping PerimeterX log line", "err", err) // nolint:errcheck
+				continue
+			}
+			if entryLabels == nil {
+				continue
+			}
+		}
+
+		if err := b.add(ctx, entry{entryLabels, logproto.Entry{
 			Line:      logLine,
 			Timestamp: timestamp,
 		}}); err != nil {
@@ -273,6 +292,38 @@ func parseS3Log(ctx context.Context, b *batch, labels map[string]string, obj io.
 	}
 
 	return nil
+}
+
+func perimeterXLabelsForLogLine(baseLabels model.LabelSet, logLine string) (model.LabelSet, error) {
+	labels := model.LabelSet{}
+	for name, value := range baseLabels {
+		labels[name] = value
+	}
+
+	var payload map[string]interface{}
+	if err := json.Unmarshal([]byte(logLine), &payload); err != nil {
+		return nil, fmt.Errorf("failed to parse PerimeterX log line as JSON: %w", err)
+	}
+
+	for sourceField, labelName := range perimeterXLabelMappings {
+		value, ok := payload[sourceField]
+		if !ok || value == nil {
+			continue
+		}
+
+		labelValueRaw := fmt.Sprint(value)
+		if labelValueRaw == "" || strings.EqualFold(labelValueRaw, "UNDEFINED") {
+			continue
+		}
+
+		labelValue := model.LabelValue(labelValueRaw)
+		if !labelValue.IsValid() {
+			return nil, fmt.Errorf("invalid PerimeterX label value for field %q", sourceField)
+		}
+		labels[model.LabelName(labelName)] = labelValue
+	}
+
+	return applyLabels(labels), nil
 }
 
 func getLabels(record events.S3EventRecord) (map[string]string, error) {
